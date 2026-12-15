@@ -4,12 +4,51 @@ A faster engine for ShbeebHash v1, plugged into the stock public miner (`gpu_min
 are unmodified MIT copies from the shbeeb-chain repo, `contrib/shbeeb/`). Pool, solo and `--bench` modes are
 unchanged.
 
-Fastest (v6, needs `nvcc` and PyTorch, no CuPy; defaults to chunk 32,768 and batch 524,288):
+Works on **Windows and Linux** with any **NVIDIA RTX 30, 40 or 50 series** card (compute capability 8.0+;
+also A100/H100/L4/L40). Needs Python 3.10–3.13, an up-to-date NVIDIA driver, PyTorch with CUDA and NumPy.
+No CUDA toolkit, CuPy or Visual Studio needed: `turbo.cu` is compiled for your card on first start by NVRTC,
+which ships with PyTorch (or by `nvcc` if it is on PATH), and cached in the temp folder.
+
+## Download and install (private repo)
+
+The repo is private, so you sign in to GitHub once with the GitHub CLI and clone it with a command.
+
+**Windows (PowerShell):**
+
+```powershell
+winget install --id GitHub.cli -e
+gh auth login
+gh repo clone shbeebsloan-cyber/shbeeb-turbo-miner
+cd shbeeb-turbo-miner
+py -m venv venv
+venv\Scripts\pip install torch --index-url https://download.pytorch.org/whl/cu128
+venv\Scripts\pip install numpy
+venv\Scripts\python shbeeb_turbo_torch.py --bench 30
+```
+
+(Windows support is new: the NVRTC build was tested on Linux; the Windows-specific parts — `nvcuda.dll`, the temp-folder cache — have not been run on a Windows machine yet. Open a new PowerShell after installing the GitHub CLI so `gh` is on PATH. If `py` is missing, install
+Python from python.org first.)
+
+**Linux:**
+
+```bash
+gh auth login
+gh repo clone shbeebsloan-cyber/shbeeb-turbo-miner && cd shbeeb-turbo-miner
+python3 -m venv venv
+venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cu128
+venv/bin/pip install numpy
+venv/bin/python shbeeb_turbo_torch.py --bench 30
+```
+
+## Mining
 
 ```
-python shbeeb_turbo_torch.py --bench 30
 python shbeeb_turbo_torch.py --pool https://shbeebpool.com/coin --mode public --address shb1...
 ```
+
+(use `venv\Scripts\python` on Windows or `venv/bin/python` on Linux). Optional `--chunk 32768` (RTX 3060) or
+`--chunk 65536` (RTX 5090) gave 2–3% more. `TURBO_COMPILER=nvrtc` or `nvcc` forces a compiler. The stock miner
+for comparison: `python gpu_miner.py --device cuda --bench 30` (needs `cupy-cuda12x` too).
 
 `TURBO_V=5`, `4` or `1` selects older kernels; if a version fails the start-up self-test the launcher falls back to the next one. `shbeeb_turbo.py` is the first CuPy launcher (v1 kernels only).
 

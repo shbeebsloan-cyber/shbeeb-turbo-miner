@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
-"""Shbeeb turbo miner without CuPy: same turbo.cu kernels, compiled with nvcc and launched through the CUDA
-driver API (ctypes), with PyTorch for memory and streams. For machines that have PyTorch + nvcc
-(e.g. runpod/pytorch *-devel images) but where installing CuPy is a problem. Same options as shbeeb_turbo.py.
+"""Shbeeb turbo miner: turbo.cu kernels launched through the CUDA driver API (ctypes), with PyTorch for
+memory and streams. Runs on Linux and Windows with any NVIDIA RTX 30/40/50 card (compute capability 8.0+).
+turbo.cu is compiled for the card found, by nvcc when it is on PATH, otherwise by NVRTC (which comes with
+PyTorch), so a CUDA toolkit is optional. Set TURBO_COMPILER=nvrtc or nvcc to force one.
 """
 import ctypes
+import ctypes.util
+import glob
+import hashlib
 import os
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -19,7 +25,9 @@ import shbeebhash as sh  # noqa: E402
 
 N, K, M = sh.N, sh.K, sh.M
 CHUNK_ARG = None
-cu = ctypes.CDLL("libcuda.so.1")
+IS_WIN = sys.platform.startswith("win")
+cu = ctypes.CDLL("nvcuda.dll" if IS_WIN else "libcuda.so.1")
+cu.cuModuleLoadData.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
 cu.cuLaunchKernel.argtypes = [ctypes.c_void_p] + [ctypes.c_uint] * 6 + [ctypes.c_uint, ctypes.c_void_p,
                                                                        ctypes.c_void_p, ctypes.c_void_p]
 
@@ -27,6 +35,86 @@ cu.cuLaunchKernel.argtypes = [ctypes.c_void_p] + [ctypes.c_uint] * 6 + [ctypes.c
 def ck(r):
     if r:
         raise RuntimeError(f"CUDA driver error {r}")
+
+
+def _find_nvrtc():
+    """NVRTC from PyTorch's own files, the pip nvidia-cuda-nvrtc package, or a CUDA toolkit."""
+    tdir = os.path.dirname(torch.__file__)
+    site = os.path.dirname(tdir)
+    if IS_WIN:
+        pats = [os.path.join(tdir, "lib", "nvrtc64_*.dll"),
+                os.path.join(site, "nvidia", "cuda_nvrtc", "bin", "nvrtc64_*.dll"),
+                os.path.join(os.environ.get("CUDA_PATH", ""), "bin", "nvrtc64_*.dll")]
+    else:
+        pats = [os.path.join(site, "nvidia", "cuda_nvrtc", "lib", "libnvrtc.so*"),
+                os.path.join(tdir, "lib", "libnvrtc*.so*"),
+                "/usr/local/cuda/lib64/libnvrtc.so*", "/usr/local/cuda-*/lib64/libnvrtc.so*"]
+    for pat in pats:
+        for f in sorted(glob.glob(pat), reverse=True):
+            if "builtins" in os.path.basename(f) or "alt" in os.path.basename(f):
+                continue
+            try:
+                return ctypes.CDLL(f)
+            except OSError:
+                pass
+    name = ctypes.util.find_library("nvrtc")
+    if name:
+        return ctypes.CDLL(name)
+    raise RuntimeError("NVRTC not found: install PyTorch with CUDA (pip install torch --index-url "
+                       "https://download.pytorch.org/whl/cu128) or put nvcc on PATH")
+
+
+def _nvrtc_cubin(src_text, arch):
+    nv = _find_nvrtc()
+    prog = ctypes.c_void_p()
+    r = nv.nvrtcCreateProgram(ctypes.byref(prog), src_text.encode(), b"turbo.cu", 0, None, None)
+    if r:
+        raise RuntimeError(f"nvrtcCreateProgram error {r}")
+    opts = [f"--gpu-architecture=sm_{arch}".encode(), b"-default-device"]
+    arr = (ctypes.c_char_p * len(opts))(*opts)
+    r = nv.nvrtcCompileProgram(prog, len(opts), arr)
+    n = ctypes.c_size_t()
+    nv.nvrtcGetProgramLogSize(prog, ctypes.byref(n))
+    log = ctypes.create_string_buffer(n.value)
+    nv.nvrtcGetProgramLog(prog, log)
+    if r:
+        raise RuntimeError("NVRTC failed to compile turbo.cu:\n" + log.value.decode(errors="replace"))
+    nv.nvrtcGetCUBINSize(prog, ctypes.byref(n))
+    if not n.value:
+        raise RuntimeError(f"this NVRTC cannot make code for sm_{arch}; it is too old for this card")
+    buf = ctypes.create_string_buffer(n.value)
+    nv.nvrtcGetCUBIN(prog, buf)
+    nv.nvrtcDestroyProgram(ctypes.byref(prog))
+    return buf.raw
+
+
+def build_cubin(src_path, major, minor):
+    """Compile turbo.cu for this card once, cached in the temp folder by source hash, arch and compiler."""
+    arch = f"{major}{minor}"
+    text = open(src_path, encoding="utf-8").read()
+    want = os.environ.get("TURBO_COMPILER", "").lower()
+    use_nvcc = want == "nvcc" or (want != "nvrtc" and shutil.which("nvcc") is not None)
+    comp = "nvcc" if use_nvcc else "nvrtc"
+    tag = hashlib.sha256(text.encode()).hexdigest()[:12]
+    cache = os.path.join(tempfile.gettempdir(), f"shbeeb_turbo_sm{arch}_{comp}_{tag}.cubin")
+    if os.path.exists(cache) and os.path.getsize(cache) > 0:
+        return open(cache, "rb").read(), comp
+    if use_nvcc:
+        try:  # on Windows nvcc also needs Visual Studio's cl.exe; without it fall back to NVRTC
+            subprocess.run(["nvcc", "-cubin", f"-arch=sm_{arch}", "-O3", "-o", cache, src_path], check=True)
+            return open(cache, "rb").read(), comp
+        except (OSError, subprocess.CalledProcessError):
+            if want == "nvcc":
+                raise
+            comp = "nvrtc"
+            cache = cache.replace("_nvcc_", "_nvrtc_")
+            if os.path.exists(cache) and os.path.getsize(cache) > 0:
+                return open(cache, "rb").read(), comp
+    data = _nvrtc_cubin(text, arch)
+    with open(cache + ".part", "wb") as f:
+        f.write(data)
+    os.replace(cache + ".part", cache)
+    return data, comp
 
 
 class TorchTurboHasher(gm.OpenCLHasher):  # reuses search(); everything else is here
@@ -39,11 +127,10 @@ class TorchTurboHasher(gm.OpenCLHasher):  # reuses search(); everything else is 
         major, minor = torch.cuda.get_device_capability(device_index)
         if (major, minor) < (8, 0):
             raise RuntimeError(f"{self.name} is compute capability {major}.{minor}; turbo needs 8.0+")
-        cubin = f"/tmp/turbo_sm{major}{minor}.cubin"
         src = os.environ.get("TURBO_CU", os.path.join(HERE, "turbo.cu"))
-        subprocess.run(["nvcc", "-cubin", f"-arch=sm_{major}{minor}", "-O3", "-o", cubin, src], check=True)
+        self._cubin, self.compiler = build_cubin(src, major, minor)
         mod = ctypes.c_void_p()
-        ck(cu.cuModuleLoad(ctypes.byref(mod), cubin.encode()))
+        ck(cu.cuModuleLoadData(ctypes.byref(mod), self._cubin))
         self.fn = {}
         for n in ("seeds", "gemm_tc", "finish", "gemm_v2", "finish_v2", "gemm_v3", "gemm_v4", "finish_v4", "gemm_v5", "gemm_v6", "sha_v6", "agen_v7", "gemm_v7", "sha_v7", "gemm_v8", "sha_v8"):
             f = ctypes.c_void_p()
@@ -72,7 +159,7 @@ class TorchTurboHasher(gm.OpenCLHasher):  # reuses search(); everything else is 
         self.d_found = torch.empty(1, dtype=torch.int32, device=d)
         self.d_hashes = torch.empty(32 * self.batch, dtype=torch.uint8, device=d)
         self.d_target = torch.zeros(32, dtype=torch.uint8, device=d)
-        self.engine = f"turbo v{self.version} int8 tensor cores (nvcc + driver API), chunk {self.chunk}"
+        self.engine = f"turbo v{self.version} int8 tensor cores ({self.compiler} + driver API), chunk {self.chunk}"
 
     def _launch(self, name, grid, block, args, stream, smem=0):
         vals = [ctypes.c_void_p(a.data_ptr()) if isinstance(a, torch.Tensor) else ctypes.c_uint32(int(a))
@@ -269,6 +356,11 @@ def profile(batch=131072):
 
 def main():
     global CHUNK_ARG
+    for st in (sys.stdout, sys.stderr):  # a Windows console code page must never crash a "block found" line
+        try:
+            st.reconfigure(errors="replace")
+        except Exception:
+            pass
     argv = sys.argv[1:]
     if "--prof" in argv:
         return profile(524288)
