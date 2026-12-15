@@ -9,36 +9,34 @@ also A100/H100/L4/L40). Needs Python 3.10–3.13, an up-to-date NVIDIA driver, P
 No CUDA toolkit, CuPy or Visual Studio needed: `turbo.cu` is compiled for your card on first start by NVRTC,
 which ships with PyTorch (or by `nvcc` if it is on PATH), and cached in the temp folder.
 
-## Download and install (private repo)
+## Download and install
 
-The repo is private, so you sign in to GitHub once with the GitHub CLI and clone it with a command.
+Download the zip from the [latest release](https://github.com/shbeebsloan-cyber/shbeeb-turbo-miner/releases/latest)
+and unpack it, or clone the repo with git. Then install PyTorch (CUDA build) and NumPy in a virtual environment.
 
-**Windows (PowerShell):**
+**Linux** (tested: RTX 3060, 4090 and 5090 on Ubuntu):
+
+```bash
+git clone https://github.com/shbeebsloan-cyber/shbeeb-turbo-miner && cd shbeeb-turbo-miner
+python3 -m venv venv
+venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cu128
+venv/bin/pip install numpy
+venv/bin/python shbeeb_turbo_torch.py --bench 30
+```
+
+**Windows (beta):** the code is the same, but the Windows-specific parts (loading `nvcuda.dll`, the temp-folder
+cache) have not been run on a Windows machine yet. If it fails, the self-test falls back to the stock engine or
+stops; please report what it prints in `#mining-help` on the Shbeeb Coin Discord.
 
 ```powershell
-winget install --id GitHub.cli -e
-gh auth login
-gh repo clone shbeebsloan-cyber/shbeeb-turbo-miner
-cd shbeeb-turbo-miner
+cd shbeeb-turbo-miner          # the unpacked zip folder
 py -m venv venv
 venv\Scripts\pip install torch --index-url https://download.pytorch.org/whl/cu128
 venv\Scripts\pip install numpy
 venv\Scripts\python shbeeb_turbo_torch.py --bench 30
 ```
 
-(Windows support is new: the NVRTC build was tested on Linux; the Windows-specific parts — `nvcuda.dll`, the temp-folder cache — have not been run on a Windows machine yet. Open a new PowerShell after installing the GitHub CLI so `gh` is on PATH. If `py` is missing, install
-Python from python.org first.)
-
-**Linux:**
-
-```bash
-gh auth login
-gh repo clone shbeebsloan-cyber/shbeeb-turbo-miner && cd shbeeb-turbo-miner
-python3 -m venv venv
-venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cu128
-venv/bin/pip install numpy
-venv/bin/python shbeeb_turbo_torch.py --bench 30
-```
+(If `py` is missing, install Python 3.10–3.13 from python.org first.)
 
 ## Mining
 
@@ -171,14 +169,14 @@ Secure 5090 (EUR-NO-1), image runpod/pytorch:2.8.0-py3.11-cuda12.8.1 (sm_120 nee
 
 GEMM scaled ~1.5x over the 4090, SHA only ~1.07x, so SHA is now the limit. Use `--chunk 65536` on a 5090.
 
-## RTX 3060 (2026-12-15, user's Clore server)
+## RTX 3060 (2026-12-15)
 
 Ubuntu 24.04, driver 595, no CUDA toolkit: venv + torch cu128 + cupy-cuda12x, `cuda-nvcc-12-8` from NVIDIA's apt repo (pip's nvidia-cuda-nvcc-cu12 ships no nvcc). Stock needs shbeebhash.cl next to gpu_miner.py.
 
 | test | result |
 |---|---|
 | stock gpu_miner.py --device cuda --bench 30 | 305,535 guesses/s (151 W) |
-| turbo v6, default chunk 7168 | 2,776,482 |
+| turbo v6, default chunk 7168 | 2,776,482 (clean install, NVRTC, no CUDA toolkit: 2,776,561) |
 | turbo v6, --chunk 32768 | **2,842,383** (170 W), **9.3x stock on the same card** |
 | prof: v6 gemm / sha | 3.98 / 8.66 M nonces/s |
 | pool, --chunk 32768 | ~2.6-2.7M hashes/s, 2 shares accepted, 0 rejected |
