@@ -1,4 +1,4 @@
-# Shbeeb turbo miner (NVIDIA)
+# Shbeeb turbo miner (NVIDIA and Mac)
 
 A faster engine for ShbeebHash v1, plugged into the stock public miner (`gpu_miner.py` and `shbeebhash.py`
 are unmodified MIT copies from the shbeeb-chain repo, `contrib/shbeeb/`). Pool, solo and `--bench` modes are
@@ -37,6 +37,20 @@ venv\Scripts\python shbeeb_turbo_torch.py --bench 30
 ```
 
 (If `py` is missing, install Python 3.10–3.13 from python.org first.)
+
+**Mac (Apple silicon M1 or newer), Terminal:**
+
+```bash
+brew install gh
+gh auth login
+gh repo clone shbeebsloan-cyber/shbeeb-turbo-miner && cd shbeeb-turbo-miner
+python3 -m venv venv
+venv/bin/pip install numpy pyobjc-framework-Metal
+venv/bin/python shbeeb_turbo_metal.py --bench 30
+```
+
+(no Homebrew? install the GitHub CLI from https://cli.github.com instead.) Mining on a Mac:
+`venv/bin/python shbeeb_turbo_metal.py --pool https://shbeebpool.com/coin --mode public --address shb1...`
 
 ## Mining
 
@@ -180,3 +194,27 @@ Ubuntu 24.04, driver 595, no CUDA toolkit: venv + torch cu128 + cupy-cuda12x, `c
 | turbo v6, --chunk 32768 | **2,842,383** (170 W), **9.3x stock on the same card** |
 | prof: v6 gemm / sha | 3.98 / 8.66 M nonces/s |
 | pool, --chunk 32768 | ~2.6-2.7M hashes/s, 2 shares accepted, 0 rejected |
+
+## Mac / Apple silicon (Metal), 2026-12-15
+
+`shbeeb_turbo_metal.py` + `turbo.metal`: same plug-in design (stock pool/solo/bench code), Metal through PyObjC.
+Apple GPUs have no int8 tensor cores, but every partial sum of ShbeebHash is an integer below 2^22, so half
+inputs (exact for -64..63) with float32 accumulators on `simdgroup_matrix` are exact. Kernels: seeds, expand
+(A as half), gemm (4 simdgroups x 16 rows x 64 columns, fragments loaded straight from device memory), finish
+(nonce-interleaved low bytes, one thread per nonce).
+
+Measured on a MacBook Air M4 (10-core GPU) **on battery with Low Power Mode on**, stock and turbo run back to
+back (20 s each, twice):
+
+| | guesses/s |
+|---|---|
+| stock `gpu_miner.py --device opencl` | 37,335 / 40,638 |
+| turbo `shbeeb_turbo_metal.py --chunk 2048` | **61,444 / 55,443** (~1.5x) |
+
+Pool mode ran at 53-56k hashes/s (no share in 2 minutes, as expected at this rate); `search()` was checked
+against the reference with easy targets. What was tried on the M4: threadgroup-staged simdgroup GEMM
+(0.5 TFLOPS), scalar 8x8-per-thread FMA GEMM (0.27), direct-load simdgroup tiles swept over shapes (best
+16 x 64 per simdgroup: 3.0 TFLOPS in short bursts, ~0.9-1.1 sustained in Low Power Mode). Using the CPU's
+matrix unit (Accelerate sgemm, ~49k nonces/s alone) at the same time as the GPU only added ~8k in Low Power
+Mode, so it is not in the miner. Plugged in with Low Power Mode off it should be noticeably faster; not yet
+measured.
